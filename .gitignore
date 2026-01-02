@@ -1,3 +1,6 @@
 venv
 .env
 codesage.*
+.codesage_data
+__pycache__
+
