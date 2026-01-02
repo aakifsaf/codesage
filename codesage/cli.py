@@ -34,7 +34,7 @@ def print_banner():
     """Print CodeSage banner."""
     banner = """
     ╔═══════════════════════════════════════════════════════════╗
-    ║                   [bold cyan]CodeSage[/bold cyan] v0.1.0               ║
+    ║                   [bold cyan]CodeSage[/bold cyan] v0.1.0                         ║
     ║      Privacy-First AI Semantic Code Auditor               ║
     ╚═══════════════════════════════════════════════════════════╝
     """

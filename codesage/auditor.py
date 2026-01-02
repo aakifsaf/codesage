@@ -27,52 +27,112 @@ class AuditIssueParser(BaseOutputParser):
     def parse(self, text: str) -> List[Dict[str, Any]]:
         """
         Parse LLM response into structured audit issues.
-        Expected format is JSON list of issue objects.
         """
+        original_text = text
+        text = text.strip()
+        
+        # Strategy 1: Try direct JSON parse
         try:
-            # Try to find JSON array in the response
-            lines = text.strip().split('\n')
-            json_start = -1
-            json_end = -1
-            
-            for i, line in enumerate(lines):
-                if line.strip().startswith('['):
-                    json_start = i
-                if line.strip().endswith(']'):
-                    json_end = i
-                    break
-            
-            if json_start != -1 and json_end != -1:
-                json_str = '\n'.join(lines[json_start:json_end + 1])
+            issues = json.loads(text)
+            if isinstance(issues, list):
+                return self._validate_issues(issues)
+        except json.JSONDecodeError:
+            pass
+        
+        # Strategy 2: Try to extract JSON from markdown code blocks
+        import re
+        
+        # Try to find JSON in ```json ... ``` or ``` ... ```
+        json_patterns = [
+            r'```json\s*(.*?)\s*```',  # ```json ... ```
+            r'```\s*(.*?)\s*```',      # ``` ... ```
+            r'\[\s*\{.*?\}\s*\]',      # Raw JSON array in text
+        ]
+        
+        for pattern in json_patterns:
+            matches = re.findall(pattern, text, re.DOTALL)
+            for match in matches:
+                try:
+                    issues = json.loads(match.strip())
+                    if isinstance(issues, list):
+                        validated = self._validate_issues(issues)
+                        if validated:
+                            return validated
+                except:
+                    continue
+        
+        # Strategy 3: Try to find JSON-like structures
+        try:
+            # Look for array of objects pattern
+            start = text.find('[')
+            end = text.rfind(']') + 1
+            if start != -1 and end > start:
+                json_str = text[start:end]
                 issues = json.loads(json_str)
-            else:
-                # Try to parse the entire response as JSON
-                issues = json.loads(text.strip())
-            
-            # Validate issues structure
-            if not isinstance(issues, list):
-                issues = [issues]
-            
-            validated_issues = []
-            for issue in issues:
-                if isinstance(issue, dict):
-                    validated_issues.append(issue)
-            
-            return validated_issues
-            
-        except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse LLM response as JSON: {e}\nResponse: {text[:500]}...")
-            # Fallback: return a generic issue with the raw text
-            return [{
-                "title": "Analysis Output (Unparsed)",
-                "severity": "info",
-                "category": "misc",
-                "description": text[:1000],
-                "file": "unknown",
-                "line": 0,
-                "confidence": 0.5,
-                "recommendation": "The LLM response could not be parsed. Review manually."
-            }]
+                if isinstance(issues, list):
+                    return self._validate_issues(issues)
+        except:
+            pass
+        
+        # Strategy 4: If all else fails, create structured output from text
+        logger.warning(f"Could not parse LLM response as JSON. Creating structured fallback.")
+        return self._create_fallback_issue(original_text)
+    
+    def _validate_issues(self, issues: List[Any]) -> List[Dict[str, Any]]:
+        """Validate and clean issue objects."""
+        validated = []
+        for issue in issues:
+            if isinstance(issue, dict):
+                # Ensure all required fields exist
+                clean_issue = {
+                    "title": issue.get("title", "Unnamed Issue"),
+                    "severity": issue.get("severity", "medium"),
+                    "category": issue.get("category", "misc"),
+                    "description": issue.get("description", ""),
+                    "file": issue.get("file", "unknown"),
+                    "line": issue.get("line", 0),
+                    "confidence": min(max(float(issue.get("confidence", 0.5)), 0.0), 1.0),
+                    "recommendation": issue.get("recommendation", ""),
+                    "code_snippet": issue.get("code_snippet", "")
+                }
+                validated.append(clean_issue)
+        return validated
+    
+    def _create_fallback_issue(self, text: str) -> List[Dict[str, Any]]:
+        """Create a structured issue from unparsable text."""
+        # Extract key information from text
+        lines = text.split('\n')
+        title = "Analysis Output"
+        description = text[:500] + "..." if len(text) > 500 else text
+        
+        # Try to extract severity from text
+        severity = "info"
+        for line in lines:
+            line_lower = line.lower()
+            if any(word in line_lower for word in ["critical", "severe", "dangerous"]):
+                severity = "critical"
+                break
+            elif any(word in line_lower for word in ["high", "major", "important"]):
+                severity = "high"
+                break
+            elif any(word in line_lower for word in ["medium", "moderate"]):
+                severity = "medium"
+                break
+            elif any(word in line_lower for word in ["low", "minor"]):
+                severity = "low"
+                break
+        
+        return [{
+            "title": title,
+            "severity": severity,
+            "category": "misc",
+            "description": description,
+            "file": "unknown",
+            "line": 0,
+            "confidence": 0.3,
+            "recommendation": "LLM response format issue. Check prompts.",
+            "code_snippet": ""
+        }]
     
     @property
     def _type(self) -> str:
@@ -144,30 +204,40 @@ class CodeAuditor:
         """Create prompt templates for different audit categories."""
         
         # Base system prompt
-        system_prompt = """You are CodeSage, an expert static code analysis AI. 
-Your task is to analyze source code and identify issues, vulnerabilities, and improvement opportunities.
+        system_prompt = """You are CodeSage, a static code analysis AI. You MUST output ONLY valid JSON.
 
-You will be provided with:
-1. A code query or file path to analyze
-2. Relevant code context retrieved from the codebase
+OUTPUT FORMAT RULES:
+1. Output MUST be a JSON array
+2. Each item in array MUST be a JSON object
+3. Each object MUST have these 9 exact fields (no more, no less):
+   - "title": string
+   - "severity": "critical" or "high" or "medium" or "low" or "info"
+   - "category": "security" or "performance" or "maintainability" or "best_practices" or "architecture" or "misc"
+   - "description": string
+   - "file": string (filename or "unknown")
+   - "line": number (0 if unknown)
+   - "confidence": number between 0.0 and 1.0
+   - "recommendation": string
+   - "code_snippet": string (can be empty)
 
-IMPORTANT OUTPUT FORMAT:
-You MUST output a JSON array of issues. Each issue should have this structure:
-[
-  {{
-    "title": "Brief descriptive title",
-    "severity": "critical|high|medium|low|info",
-    "category": "security|performance|maintainability|best_practices|architecture|misc",
-    "description": "Detailed description of the issue",
-    "file": "relative/path/to/file.ext",
-    "line": 123,  # 0 if not specific
-    "confidence": 0.95,  # 0.0 to 1.0
-    "recommendation": "Specific fix or improvement suggestion",
-    "code_snippet": "Relevant code snippet if applicable"
-  }}
-]
+4. DO NOT include any text, markdown, explanations, or formatting outside the JSON array.
+5. DO NOT use triple backticks, comments, or additional text.
+6. The ENTIRE response must be parseable by json.loads()
 
-Only output the JSON array, no additional text or explanation."""
+EXAMPLE OUTPUT:
+[{{
+    "title": "SQL Injection", 
+    "severity": "critical", 
+    "category": "security", 
+    "description": "Direct string interpolation in SQL query", 
+    "file": "auth.py", 
+    "line": 15, 
+    "confidence": 0.95, 
+    "recommendation": "Use parameterized queries", 
+    "code_snippet": "query = f'SELECT * FROM users WHERE username = {{username}}'"
+    }}]
+
+Now analyze the code and output JSON ONLY:"""
         
         # Category-specific instructions
         category_instructions = {

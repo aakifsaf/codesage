@@ -25,6 +25,9 @@ dependencies = [
     "watchdog>=3.0.0",
     "rich>=13.7.0",
     "python-multipart>=0.0.6",
+    "langchain-ollama>=0.1.0",
+    "langchain-huggingface>=1.2.0",
+    "langchain-chroma>=1.1.0",
 ]
 
 [project.optional-dependencies]
