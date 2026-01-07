@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # --- LLM (via Ollama) ---
     llm_model: str = "llama3.2:3b"  # Default model. Must be pulled via `ollama pull llama3.1:8b`
     llm_base_url: str = "http://localhost:11434"  # Default Ollama URL
-    llm_temperature: float = 0.1  # Low temperature for more deterministic, factual output
+    llm_temperature: float = 0.0  # Low temperature for more deterministic, factual output
     
     # --- Embeddings ---
     embedding_model: str = "all-MiniLM-L6-v2"  # Local sentence-transformers model
