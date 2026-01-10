@@ -347,7 +347,7 @@ def clear_command(args):
 
 
 def serve_command(args):
-    """Handle serve command to start web UI/API."""
+    """Handle serve command to start web UI/API server."""
     print_banner()
     
     if not settings.ui_enabled:
@@ -357,10 +357,13 @@ def serve_command(args):
     console.print(f"[bold]Starting CodeSage Web UI on http://{settings.api_host}:{settings.api_port}[/bold]")
     console.print("[dim]Press Ctrl+C to stop the server.[/dim]\n")
     
-    # We'll implement the web server in a separate module
-    # For now, just show a message
-    console.print("[yellow]Web server module not implemented yet.[/yellow]")
-    console.print("[dim]Run 'codesage index' and 'codesage audit' commands for now.[/dim]")
+    try:
+        from codesage.web.app import start_server
+        start_server(host=settings.api_host, port=settings.api_port)
+    except ImportError as e:
+        console.print(f"[red]Error starting web server: {e}[/red]")
+        console.print("[yellow]Make sure FastAPI and uvicorn are installed.[/yellow]")
+        console.print("[dim]Install with: pip install fastapi uvicorn[/dim]")
 
 
 def main():

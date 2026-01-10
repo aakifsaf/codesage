@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CodeSage - Privacy-First AI Code Auditor</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+<body>
+    <!-- Navigation -->
+    <nav class="navbar">
+        <div class="nav-container">
+            <div class="nav-brand">
+                <i class="fas fa-shield-alt"></i>
+                <h1>CodeSage</h1>
+                <span class="beta-badge">BETA</span>
+            </div>
+            <div class="nav-links">
+                <a href="#upload" class="nav-link active">Upload</a>
+                <a href="#projects" class="nav-link">Projects</a>
+                <a href="#analyze" class="nav-link">Analyze</a>
+                <a href="#about" class="nav-link">About</a>
+            </div>
+        </div>
+    </nav>
+
+    <!-- Main Content -->
+    <div class="container">
+        <!-- Hero Section -->
+        <section class="hero">
+            <div class="hero-content">
+                <h2><i class="fas fa-lock"></i> Privacy-First AI Code Auditor</h2>
+                <p class="subtitle">Analyze your code for security vulnerabilities, performance issues, and best practices violations — <strong>100% locally, zero data leaves your machine.</strong></p>
+                
+                <div class="features-grid">
+                    <div class="feature">
+                        <i class="fas fa-user-shield"></i>
+                        <h3>Absolute Privacy</h3>
+                        <p>All processing happens locally via Ollama + ChromaDB</p>
+                    </div>
+                    <div class="feature">
+                        <i class="fas fa-robot"></i>
+                        <h3>AI-Powered Analysis</h3>
+                        <p>Semantic understanding beyond traditional linters</p>
+                    </div>
+                    <div class="feature">
+                        <i class="fas fa-bolt"></i>
+                        <h3>Zero API Costs</h3>
+                        <p>No cloud fees, no data transmission costs</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Upload Section -->
+        <section id="upload" class="card">
+            <h2><i class="fas fa-cloud-upload-alt"></i> Upload Your Code</h2>
+            <p class="card-subtitle">Upload your project files for analysis. Supports .py, .js, .java, .go, and more.</p>
+            
+            <div class="upload-area" id="dropArea">
+                <i class="fas fa-folder-open upload-icon"></i>
+                <p class="upload-text">Drag & drop your code files here</p>
+                <p class="upload-subtext">or click to browse</p>
+                <input type="file" id="fileInput" multiple webkitdirectory directory style="display: none;">
+                
+                <div class="file-list" id="fileList">
+                    <!-- Files will appear here -->
+                </div>
+            </div>
+            
+            <div class="form-group">
+                <label for="projectName"><i class="fas fa-project-diagram"></i> Project Name</label>
+                <input type="text" id="projectName" placeholder="e.g., my-web-app" required>
+            </div>
+            
+            <button class="btn btn-primary btn-large" onclick="uploadProject()">
+                <i class="fas fa-search"></i> Index & Analyze Project
+            </button>
+            
+            <div class="progress-container" id="progressContainer" style="display: none;">
+                <div class="progress-bar" id="progressBar"></div>
+                <div class="progress-text" id="progressText">Indexing files...</div>
+            </div>
+        </section>
+
+        <!-- Quick Analyze Section -->
+        <section id="analyze" class="card">
+            <h2><i class="fas fa-bolt"></i> Quick File Analysis</h2>
+            <p class="card-subtitle">Analyze a single file without creating a project.</p>
+            
+            <div class="form-group">
+                <label for="singleFile"><i class="fas fa-file-code"></i> Upload Single File</label>
+                <input type="file" id="singleFile" accept=".py,.js,.java,.go,.rs,.cpp,.c,.php,.rb">
+            </div>
+            
+            <div class="form-group">
+                <label for="auditType"><i class="fas fa-filter"></i> Audit Type</label>
+                <select id="auditType">
+                    <option value="security">Security Audit</option>
+                    <option value="performance">Performance Audit</option>
+                    <option value="maintainability">Code Quality Audit</option>
+                    <option value="full">Full Audit</option>
+                </select>
+            </div>
+            
+            <button class="btn btn-secondary" onclick="analyzeSingleFile()">
+                <i class="fas fa-play"></i> Analyze File
+            </button>
+        </section>
+
+        <!-- Projects Section -->
+        <section id="projects" class="card">
+            <h2><i class="fas fa-folder"></i> Your Projects</h2>
+            <p class="card-subtitle">Manage and audit your indexed projects.</p>
+            
+            <div class="projects-grid" id="projectsGrid">
+                <!-- Projects will appear here -->
+                <div class="empty-state" id="emptyProjects">
+                    <i class="fas fa-folder-open"></i>
+                    <p>No projects yet. Upload your code to get started.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- Results Section -->
+        <section class="card results-card" id="resultsSection" style="display: none;">
+            <h2><i class="fas fa-chart-bar"></i> Audit Results</h2>
+            <p class="card-subtitle" id="resultsSubtitle"></p>
+            
+            <div class="results-header">
+                <div class="severity-stats" id="severityStats">
+                    <!-- Stats will appear here -->
+                </div>
+                <div class="actions">
+                    <button class="btn btn-outline" onclick="exportResults('json')">
+                        <i class="fas fa-download"></i> JSON
+                    </button>
+                    <button class="btn btn-outline" onclick="exportResults('html')">
+                        <i class="fas fa-file-export"></i> HTML Report
+                    </button>
+                </div>
+            </div>
+            
+            <div class="issues-container" id="issuesContainer">
+                <!-- Issues will appear here -->
+            </div>
+        </section>
+
+        <!-- About Section -->
+        <section id="about" class="card">
+            <h2><i class="fas fa-info-circle"></i> About CodeSage</h2>
+            <div class="about-content">
+                <div class="about-text">
+                    <h3>🔒 Privacy-First Architecture</h3>
+                    <p>CodeSage operates <strong>100% offline</strong> - no sensitive intellectual property ever leaves your machine. 
+                    It combines local Retrieval-Augmented Generation (RAG) with edge-running LLMs to understand the "semantic intent" of your code.</p>
+                    
+                    <h3>🤖 How It Works</h3>
+                    <ol>
+                        <li><strong>Local Indexing</strong>: Your code is indexed into ChromaDB vector database on your machine</li>
+                        <li><strong>Semantic Analysis</strong>: Ollama runs LLM locally to understand code intent</li>
+                        <li><strong>RAG-Powered Audits</strong>: Combines code context with AI reasoning</li>
+                        <li><strong>Privacy Preserved</strong>: Zero data transmission, zero API costs</li>
+                    </ol>
+                    
+                    <div class="tech-stack">
+                        <span class="tech-badge"><i class="fas fa-database"></i> ChromaDB</span>
+                        <span class="tech-badge"><i class="fas fa-brain"></i> Ollama</span>
+                        <span class="tech-badge"><i class="fas fa-code"></i> LangChain</span>
+                        <span class="tech-badge"><i class="fas fa-shield-alt"></i> Local AI</span>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- Footer -->
+    <footer>
+        <div class="footer-content">
+            <p>CodeSage v0.1.0 | Privacy-First AI Code Auditor | 🤖 Powered by Ollama</p>
+            <p class="footer-note">🔒 Your code never leaves your machine. All analysis is performed locally.</p>
+        </div>
+    </footer>
+
+    <script src="/static/script.js"></script>
+</body>
+</html>
