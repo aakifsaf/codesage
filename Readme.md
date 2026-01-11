@@ -132,7 +132,7 @@ Configure CodeSage via environment variables (prefixed with `CODESAGE_`) or a `.
 # LLM Settings
 CODESAGE_LLM_MODEL="llama3.2:3b"     # Smaller model for testing
 CODESAGE_LLM_BASE_URL="http://localhost:11434"
-CODESAGE_LLM_TEMPERATURE=0.1
+CODESAGE_LLM_TEMPERATURE=0.0
 
 # Embeddings
 CODESAGE_EMBEDDING_MODEL="all-MiniLM-L6-v2"
