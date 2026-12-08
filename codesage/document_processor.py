@@ -2,14 +2,14 @@
 Handles loading code files, splitting them into chunks, and creating embeddings.
 """
 import logging
+import os
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Optional
 import hashlib
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import TextLoader
 from langchain_core.documents import Document
-from langchain_huggingface import HuggingFaceEmbeddings
 
 from .config import settings
 
@@ -21,77 +21,61 @@ class CodeDocumentProcessor:
     Processes code files for the vector database.
     Handles loading, splitting, and generating metadata.
     """
-    
+
     def __init__(self):
-        # Initialize the embedding model
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name=settings.embedding_model,
-            model_kwargs={'device': 'cpu'},  # Use 'cuda' if you have GPU
-            encode_kwargs={'normalize_embeddings': True}
-        )
-        
+        # Lazy-loaded so importing codesage / running `--help` stays fast
+        self._embeddings = None
+
         # Create a text splitter optimized for code
         self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,  # Smaller chunks for code context
+            chunk_size=1000,
             chunk_overlap=200,
-            separators=["\n\n", "\n", " ", ""],  # Split on natural code boundaries
+            separators=["\n\n", "\n", " ", ""],
             length_function=len,
         )
-    
+
     def load_codebase(self, project_path: Path) -> List[Document]:
         """
-        Recursively load all code files from a project directory.
-        Returns a list of LangChain Documents with metadata.
+        Recursively load all code files from a project directory, pruning ignored dirs.
         """
         documents = []
         project_path = project_path.resolve()
-        
-        # Convert ignore_dirs to Path objects for easier comparison
-        ignore_paths = [project_path / dir_pattern for dir_pattern in settings.ignore_dirs]
-        
-        for file_path in project_path.rglob("*"):
-            # Skip directories
-            if not file_path.is_file():
-                continue
-            
-            # Check if file is in ignored directory
-            if any(ignore_path in file_path.parents for ignore_path in ignore_paths):
-                continue
-            
-            # Check file extension
-            if file_path.suffix.lower() not in settings.code_extensions:
-                continue
-            
-            try:
-                # Load file content
-                loader = TextLoader(str(file_path), encoding='utf-8', autodetect_encoding=True)
-                file_docs = loader.load()
-                
-                # Add metadata to each document
-                for doc in file_docs:
-                    # Calculate file hash for change detection
+        ignore_set = set(settings.ignore_dirs)
+        allowed_exts = set(ext.lower() for ext in settings.code_extensions)
+
+        for root, dirs, files in os.walk(project_path):
+            # Prune ignored directories in-place so os.walk does not descend into them
+            dirs[:] = [d for d in dirs if d not in ignore_set]
+
+            root_path = Path(root)
+            for filename in files:
+                file_path = root_path / filename
+                if file_path.suffix.lower() not in allowed_exts:
+                    continue
+
+                try:
+                    loader = TextLoader(str(file_path), encoding='utf-8', autodetect_encoding=True)
+                    file_docs = loader.load()
                     file_hash = self._calculate_file_hash(file_path)
-                    
-                    # Store relative path for display
                     rel_path = file_path.relative_to(project_path)
-                    
-                    # Enhanced metadata
-                    doc.metadata.update({
-                        "source": str(rel_path),
-                        "absolute_path": str(file_path),
-                        "file_hash": file_hash,
-                        "file_extension": file_path.suffix.lower(),
-                        "file_size": file_path.stat().st_size,
-                        "last_modified": file_path.stat().st_mtime,
-                    })
-                
-                documents.extend(file_docs)
-                logger.info(f"Loaded: {rel_path}")
-                
-            except Exception as e:
-                logger.error(f"Error loading {file_path}: {e}")
-                continue
-        
+                    stat = file_path.stat()
+
+                    for doc in file_docs:
+                        doc.metadata.update({
+                            "source": str(rel_path),
+                            "absolute_path": str(file_path),
+                            "file_hash": file_hash,
+                            "file_extension": file_path.suffix.lower(),
+                            "file_size": stat.st_size,
+                            "last_modified": stat.st_mtime,
+                        })
+
+                    documents.extend(file_docs)
+                    logger.info(f"Loaded: {rel_path}")
+                except Exception as e:
+                    logger.error(f"Error loading {file_path}: {e}")
+                    continue
+
         logger.info(f"Total files loaded: {len(documents)}")
         return documents
     
@@ -121,8 +105,15 @@ class CodeDocumentProcessor:
             return ""
     
     def get_embeddings_model(self):
-        """Get the embeddings model instance."""
-        return self.embeddings
+        """Lazily initialize and return the embeddings model instance."""
+        if self._embeddings is None:
+            from langchain_huggingface import HuggingFaceEmbeddings
+            self._embeddings = HuggingFaceEmbeddings(
+                model_name=settings.embedding_model,
+                model_kwargs={'device': 'cpu'},
+                encode_kwargs={'normalize_embeddings': True}
+            )
+        return self._embeddings
 
 
 # Singleton instance

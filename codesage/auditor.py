@@ -3,15 +3,13 @@ The core AI auditor that uses LLM (Ollama) to analyze code with RAG context.
 """
 import logging
 import json
+import re
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 
 from langchain_ollama import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.documents import Document
 from langchain_core.output_parsers import BaseOutputParser
-from langchain_classic.chains import LLMChain
-from langchain_core.callbacks import BaseCallbackHandler
 
 from .config import settings
 from .vector_store import get_vector_store
@@ -23,32 +21,33 @@ class AuditIssueParser(BaseOutputParser):
     """
     Custom parser for extracting structured audit issues from LLM response.
     """
-    
+
     def parse(self, text: str) -> List[Dict[str, Any]]:
-        text = text.strip()
-        
-        # Strategy 1: Clean and try direct JSON parse
         cleaned = text.strip()
-        if cleaned.startswith(' '):  # Sometimes has leading space
-            cleaned = cleaned[1:]
-        
+        # Strip markdown code fences if the LLM wrapped its JSON output
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+        # Strategy 1: Direct JSON parse
         try:
             data = json.loads(cleaned)
             if isinstance(data, list):
                 return self._validate_issues(data)
         except json.JSONDecodeError:
-            logger.error(f"JSON error, trying next strategy")
-        
-        # Strategy 2: Try to extract JSON from text
-        import re
-        json_match = re.search(r'\[\s*\{.*?\}\s*\]', cleaned, re.DOTALL)
-        if json_match:
+            logger.debug("Direct JSON parse failed, trying bracket extraction")
+
+        # Strategy 2: Extract outermost JSON array
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start != -1 and end > start:
             try:
-                data = json.loads(json_match.group())
+                data = json.loads(cleaned[start : end + 1])
                 if isinstance(data, list):
                     return self._validate_issues(data)
             except Exception as e:
-                logger.error(f"Error during audit: {e}")
+                logger.warning(f"Failed to parse extracted JSON array: {e}")
+
+        return []
     
     def _validate_issues(self, issues: List[Any]) -> List[Dict[str, Any]]:
         """Validate and clean issue objects."""

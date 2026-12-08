@@ -10,10 +10,8 @@ import argparse
 
 from rich.console import Console
 from rich.table import Table
-from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
-from rich.markdown import Markdown
 
 from .config import settings
 from .vector_store import get_vector_store
@@ -262,7 +260,7 @@ def audit_command(args):
                 "summary": summary if args.mode == "project" else None
             }
             
-            with open(export_path, 'w') as f:
+            with open(export_path, 'w', encoding='utf-8') as f:
                 json.dump(export_data, f, indent=2)
             
             console.print(f"\n[green]✓ Issues exported to: {export_path}[/green]")

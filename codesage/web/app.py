@@ -1,14 +1,20 @@
 """
 FastAPI Web UI for CodeSage - Privacy-First AI Code Auditor
 """
+from datetime import datetime
+import hashlib
+import html
+import logging
 import os
-import tempfile
+import re
 import shutil
-import json
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Dict, Any
+
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import uvicorn
@@ -16,6 +22,12 @@ import uvicorn
 from ..auditor import get_auditor
 from ..vector_store import get_vector_store
 from ..config import settings
+
+logger = logging.getLogger(__name__)
+
+MAX_FILES_PER_UPLOAD = 500
+MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MB per file
+PROJECT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,49}$")
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -36,12 +48,55 @@ templates_dir = Path(__file__).parent / "templates"
 templates_dir.mkdir(exist_ok=True)
 templates = Jinja2Templates(directory=templates_dir)
 
-# Store temporary projects in memory (for demo)
+# In-memory cache of project metadata (supplemented by persisted ChromaDB dirs on disk)
 active_projects: Dict[str, Dict[str, Any]] = {}
 
 
+def _validate_project_name(project_name: str) -> str:
+    """Validate project_name to prevent path traversal and invalid Chroma collection names."""
+    if not project_name or not PROJECT_NAME_PATTERN.match(project_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid project name. Use 1-50 alphanumeric characters, '-' or '_' starting with a letter/digit."
+        )
+    return project_name
+
+
+def _safe_upload_path(base_dir: Path, raw_filename: Optional[str]) -> Path:
+    """Resolve an uploaded filename safely inside base_dir, rejecting path traversal."""
+    if not raw_filename:
+        raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
+    # Normalize Windows/POSIX separators and strip leading slashes/drive prefixes
+    cleaned = raw_filename.replace("\\", "/").lstrip("/")
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / cleaned).resolve()
+    if not target.is_relative_to(base_resolved) or target == base_resolved:
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    return target
+
+
+def _list_persisted_projects() -> List[str]:
+    """Return sorted project names found in memory or persisted under chroma_persist_dir."""
+    names = set(active_projects.keys())
+    persist_root = settings.chroma_persist_dir
+    if persist_root and persist_root.exists():
+        for entry in persist_root.iterdir():
+            if entry.is_dir() and PROJECT_NAME_PATTERN.match(entry.name):
+                names.add(entry.name)
+    return sorted(names)
+
+
+def _project_exists(project_name: str) -> bool:
+    if project_name in active_projects:
+        return True
+    persist_root = settings.chroma_persist_dir
+    if persist_root and (persist_root / project_name).is_dir():
+        return True
+    return False
+
+
 @app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
+def home(request: Request):
     """Home page with upload form."""
     return templates.TemplateResponse(
         "index.html",
@@ -50,7 +105,7 @@ async def home(request: Request):
 
 
 @app.get("/api/health")
-async def health_check():
+def health_check():
     """Health check endpoint."""
     return {
         "status": "healthy",
@@ -66,66 +121,66 @@ async def create_project(
     project_name: str = Form(...),
     files: List[UploadFile] = File(...)
 ):
-    """
-    Create a new project by uploading code files.
-    """
+    """Create or update a project by uploading code files."""
+    _validate_project_name(project_name)
+    if len(files) > MAX_FILES_PER_UPLOAD:
+        raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_FILES_PER_UPLOAD}).")
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="codesage_upload_"))
     try:
-        # Create temporary directory for uploaded files
-        temp_dir = Path(tempfile.mkdtemp(prefix=f"codesage_{project_name}_"))
-        
-        # Save all uploaded files
         for file in files:
-            # Preserve directory structure if provided
-            file_path = temp_dir / file.filename
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            
+            target_path = _safe_upload_path(temp_dir, file.filename)
             content = await file.read()
-            with open(file_path, "wb") as f:
-                f.write(content)
-        
-        # Index the project
-        vector_store = get_vector_store(project_name)
-        stats = vector_store.index_project(temp_dir, clear_existing=True)
-        
-        # Store project info
+            if len(content) > MAX_FILE_SIZE_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"File '{Path(file.filename).name}' exceeds max size of {MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+                )
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(content)
+
+        def _index():
+            vector_store = get_vector_store(project_name)
+            return vector_store.index_project(temp_dir, clear_existing=False)
+
+        stats = await run_in_threadpool(_index)
+
         active_projects[project_name] = {
             "name": project_name,
-            "path": str(temp_dir),
-            "indexed_at": os.path.getmtime(temp_dir),
-            "stats": stats
+            "indexed_at": datetime.now().timestamp(),
+            "stats": stats,
         }
-        
-        # Cleanup temp directory after indexing
-        shutil.rmtree(temp_dir)
-        
+
         return {
             "success": True,
             "project": project_name,
-            "message": f"Project indexed successfully",
-            "stats": stats
+            "message": "Project indexed successfully",
+            "stats": stats,
         }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error creating project '%s'", project_name)
+        raise HTTPException(status_code=500, detail="Failed to index project.")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.post("/api/audit")
-async def run_audit(
+def run_audit(
     project_name: str = Form(...),
     audit_type: str = Form("security"),
     custom_query: Optional[str] = Form(None)
 ):
-    """
-    Run an audit on an indexed project.
-    """
+    """Run an audit on an indexed project."""
+    _validate_project_name(project_name)
+    if not _project_exists(project_name):
+        raise HTTPException(status_code=404, detail=f"Project '{project_name}' not found")
+
     try:
-        if project_name not in active_projects:
-            raise HTTPException(status_code=404, detail=f"Project '{project_name}' not found")
-        
         auditor = get_auditor(project_name)
-        
+
         if custom_query:
-            # Custom query audit
             issues = auditor.audit_query(custom_query, audit_type if audit_type != "custom" else None)
             result = {
                 "audit_type": "custom_query",
@@ -133,14 +188,12 @@ async def run_audit(
                 "issues": issues,
                 "summary": {
                     "total_issues": len(issues),
-                    "severity_counts": count_severities(issues)
-                }
+                    "severity_counts": count_severities(issues),
+                },
             }
         elif audit_type == "full":
-            # Full project audit
             result = auditor.full_project_audit(sample_files=10)
         else:
-            # Category-specific audit
             query = f"Analyze code for {audit_type} issues"
             issues = auditor.audit_query(query, audit_type)
             result = {
@@ -148,66 +201,73 @@ async def run_audit(
                 "issues": issues,
                 "summary": {
                     "total_issues": len(issues),
-                    "severity_counts": count_severities(issues)
-                }
+                    "severity_counts": count_severities(issues),
+                },
             }
-        
+
         return {
             "success": True,
             "project": project_name,
             "audit_type": audit_type,
-            "result": result
+            "result": result,
         }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error auditing project '%s'", project_name)
+        raise HTTPException(status_code=500, detail="Audit failed.")
 
 
 @app.get("/api/projects/{project_name}")
-async def get_project_info(project_name: str):
+def get_project_info(project_name: str):
     """Get information about a project."""
-    if project_name not in active_projects:
+    _validate_project_name(project_name)
+    if not _project_exists(project_name):
         raise HTTPException(status_code=404, detail="Project not found")
-    
-    # Get vector store stats
+
     vector_store = get_vector_store(project_name)
     stats = vector_store.get_collection_stats()
-    
+
     return {
         "project": project_name,
         "active": True,
         "stats": stats,
-        "info": active_projects[project_name]
+        "info": active_projects.get(project_name, {"name": project_name, "stats": stats}),
     }
 
 
 @app.get("/api/projects")
-async def list_projects():
-    """List all active projects."""
+def list_projects():
+    """List all indexed projects."""
+    projects = _list_persisted_projects()
     return {
-        "projects": list(active_projects.keys()),
-        "count": len(active_projects)
+        "projects": projects,
+        "count": len(projects),
     }
 
 
 @app.delete("/api/projects/{project_name}")
-async def delete_project(project_name: str):
+def delete_project(project_name: str):
     """Delete a project and its index."""
+    _validate_project_name(project_name)
     try:
-        if project_name in active_projects:
-            # Clear vector store
+        if _project_exists(project_name):
             vector_store = get_vector_store(project_name)
             vector_store.clear_index()
-            
-            # Remove from active projects
-            del active_projects[project_name]
-        
+            persist_dir = (settings.chroma_persist_dir.resolve() / project_name).resolve()
+            if persist_dir.is_relative_to(settings.chroma_persist_dir.resolve()) and persist_dir.exists():
+                shutil.rmtree(persist_dir, ignore_errors=True)
+            active_projects.pop(project_name, None)
+
         return {
             "success": True,
-            "message": f"Project '{project_name}' deleted"
+            "message": f"Project '{project_name}' deleted",
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error deleting project '%s'", project_name)
+        raise HTTPException(status_code=500, detail="Failed to delete project.")
 
 
 @app.post("/api/analyze-file")
@@ -215,78 +275,68 @@ async def analyze_single_file(
     file: UploadFile = File(...),
     audit_type: str = Form("security")
 ):
-    """
-    Analyze a single file without creating a project.
-    """
+    """Analyze a single file without creating a persistent project."""
+    safe_name = Path(file.filename or "snippet.py").name
+    content_bytes = await file.read()
+    if len(content_bytes) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="Uploaded file exceeds maximum allowed size.")
+
+    file_content = content_bytes.decode("utf-8", errors="replace")
+    project_hash = hashlib.sha256(safe_name.encode("utf-8")).hexdigest()[:8]
+    temp_project = f"temp_{project_hash}"
+    temp_dir = Path(tempfile.mkdtemp(prefix="codesage_single_"))
+
     try:
-        # Save uploaded file temporarily
-        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".py")
-        content = await file.read()
-        temp_file.write(content)
-        temp_file.close()
-        
-        # Read file content
-        with open(temp_file.name, 'r', encoding='utf-8') as f:
-            file_content = f.read()
-        
-        # Create a temporary project name
-        import hashlib
-        project_hash = hashlib.md5(file.filename.encode()).hexdigest()[:8]
-        temp_project = f"temp_{project_hash}"
-        
-        # Index the single file
-        temp_dir = Path(tempfile.mkdtemp())
-        temp_file_path = temp_dir / file.filename
-        temp_file_path.write_text(file_content)
-        
-        vector_store = get_vector_store(temp_project)
-        vector_store.index_project(temp_dir, clear_existing=True)
-        
-        # Run audit
-        auditor = get_auditor(temp_project)
-        query = f"File: {file.filename}\n\nContent:\n{file_content[:2000]}"
-        issues = auditor.audit_query(query, audit_type)
-        
-        # Cleanup
-        os.unlink(temp_file.name)
-        shutil.rmtree(temp_dir)
-        vector_store.clear_index()
-        
+        temp_file_path = _safe_upload_path(temp_dir, safe_name)
+        temp_file_path.write_text(file_content, encoding="utf-8")
+
+        def _analyze():
+            vector_store = get_vector_store(temp_project)
+            try:
+                vector_store.index_project(temp_dir, clear_existing=True)
+                auditor = get_auditor(temp_project)
+                query = f"File: {safe_name}\n\nContent:\n{file_content[:2000]}"
+                return auditor.audit_query(query, audit_type)
+            finally:
+                vector_store.clear_index()
+
+        issues = await run_in_threadpool(_analyze)
+
         return {
             "success": True,
-            "filename": file.filename,
+            "filename": safe_name,
             "audit_type": audit_type,
             "issues": issues,
             "summary": {
                 "total_issues": len(issues),
-                "severity_counts": count_severities(issues)
-            }
+                "severity_counts": count_severities(issues),
+            },
         }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error analyzing single file '%s'", safe_name)
+        raise HTTPException(status_code=500, detail="File analysis failed.")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.get("/api/export/{project_name}")
-async def export_results(project_name: str, format: str = "json"):
-    """
-    Export audit results in different formats.
-    """
-    if project_name not in active_projects:
+def export_results(project_name: str, format: str = "json"):
+    """Export audit results in JSON or HTML format."""
+    _validate_project_name(project_name)
+    if not _project_exists(project_name):
         raise HTTPException(status_code=404, detail="Project not found")
-    
-    # Get latest audit (for demo, run a quick audit)
+
     auditor = get_auditor(project_name)
     result = auditor.full_project_audit(sample_files=5)
-    
+
     if format == "json":
         return JSONResponse(content=result)
-    elif format == "html":
-        # Generate HTML report
+    if format == "html":
         html_content = generate_html_report(result, project_name)
         return HTMLResponse(content=html_content)
-    else:
-        raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
+    raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
 
 
 def count_severities(issues: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -300,15 +350,18 @@ def count_severities(issues: List[Dict[str, Any]]) -> Dict[str, int]:
 
 
 def generate_html_report(result: Dict[str, Any], project_name: str) -> str:
-    """Generate HTML report from audit results."""
+    """Generate an XSS-safe HTML report from audit results."""
     issues = result.get("issues", [])
     summary = result.get("summary", {})
-    
-    html = f"""
+    safe_project = html.escape(project_name)
+    safe_model = html.escape(settings.llm_model)
+    allowed_severities = {"critical", "high", "medium", "low", "info"}
+
+    html_out = f"""
     <!DOCTYPE html>
     <html>
     <head>
-        <title>CodeSage Audit Report - {project_name}</title>
+        <title>CodeSage Audit Report - {safe_project}</title>
         <style>
             body {{ font-family: Arial, sans-serif; margin: 40px; }}
             .header {{ background: #2c3e50; color: white; padding: 20px; border-radius: 10px; }}
@@ -330,85 +383,91 @@ def generate_html_report(result: Dict[str, Any], project_name: str) -> str:
     </head>
     <body>
         <div class="header">
-            <h1>🔍 CodeSage Audit Report</h1>
-            <p>Project: {project_name} | Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-            <p>Privacy: 100% local processing | Model: {settings.llm_model}</p>
+            <h1>CodeSage Audit Report</h1>
+            <p>Project: {safe_project} | Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p>Privacy: 100% local processing | Model: {safe_model}</p>
         </div>
-        
+
         <div class="summary">
-            <h2>📊 Summary</h2>
+            <h2>Summary</h2>
             <p>Total Issues Found: {len(issues)}</p>
     """
-    
-    # Add severity counts
+
     if "severity_distribution" in summary:
         for severity, count in summary["severity_distribution"].items():
-            html += f'<span class="severity-badge {severity}-badge">{severity}: {count}</span> '
-    
-    html += """
-        </div>
-    """
-    
-    # Add issues
+            sev_class = severity if severity in allowed_severities else "info"
+            html_out += (
+                f'<span class="severity-badge {sev_class}-badge">'
+                f'{html.escape(str(severity))}: {int(count)}</span> '
+            )
+
+    html_out += "</div>"
+
     if issues:
-        html += "<h2>🔎 Issues Found</h2>"
+        html_out += "<h2>Issues Found</h2>"
         for issue in issues:
-            severity = issue.get("severity", "medium")
-            html += f"""
-            <div class="issue {severity}">
-                <h3>{issue.get('title', 'Untitled Issue')} 
-                    <span class="severity-badge {severity}-badge">{severity.upper()}</span>
+            raw_sev = str(issue.get("severity", "medium")).lower()
+            sev_class = raw_sev if raw_sev in allowed_severities else "info"
+            title = html.escape(str(issue.get("title", "Untitled Issue")))
+            category = html.escape(str(issue.get("category", "misc")))
+            file_name = html.escape(str(issue.get("file", "unknown")))
+            line_num = html.escape(str(issue.get("line", 0)))
+            confidence = float(issue.get("confidence", 0.5)) * 100
+            description = html.escape(str(issue.get("description", "")))
+
+            html_out += f"""
+            <div class="issue {sev_class}">
+                <h3>{title}
+                    <span class="severity-badge {sev_class}-badge">{sev_class.upper()}</span>
                 </h3>
-                <p><strong>Category:</strong> {issue.get('category', 'misc')} | 
-                   <strong>Confidence:</strong> {issue.get('confidence', 0.5)*100:.0f}%</p>
-                <p><strong>File:</strong> {issue.get('file', 'unknown')}:{issue.get('line', 0)}</p>
-                <p><strong>Description:</strong> {issue.get('description', '')}</p>
+                <p><strong>Category:</strong> {category} |
+                   <strong>Confidence:</strong> {confidence:.0f}%</p>
+                <p><strong>File:</strong> {file_name}:{line_num}</p>
+                <p><strong>Description:</strong> {description}</p>
             """
-            
-            if issue.get('code_snippet'):
-                html += f"""
+
+            if issue.get("code_snippet"):
+                snippet = html.escape(str(issue["code_snippet"]))
+                html_out += f"""
                 <p><strong>Code Snippet:</strong></p>
-                <pre><code>{issue['code_snippet']}</code></pre>
+                <pre><code>{snippet}</code></pre>
                 """
-            
-            if issue.get('recommendation'):
-                html += f"""
-                <p><strong>✅ Recommendation:</strong> {issue['recommendation']}</p>
-                """
-            
-            html += "</div>"
+
+            if issue.get("recommendation"):
+                rec = html.escape(str(issue["recommendation"]))
+                html_out += f"<p><strong>Recommendation:</strong> {rec}</p>"
+
+            html_out += "</div>"
     else:
-        html += """
+        html_out += """
         <div style="text-align: center; padding: 40px; background: #d4edda; border-radius: 10px;">
-            <h2 style="color: #155724;">✅ No Issues Found!</h2>
+            <h2 style="color: #155724;">No Issues Found!</h2>
             <p>Your code appears to be clean and secure.</p>
         </div>
         """
-    
-    html += """
+
+    html_out += """
         <div style="margin-top: 40px; padding: 20px; background: #f8f9fa; border-radius: 10px; text-align: center;">
             <p>Generated by <strong>CodeSage</strong> - Privacy-First AI Code Auditor</p>
-            <p>🔒 All analysis performed locally | 🤖 Powered by Ollama + ChromaDB</p>
+            <p>All analysis performed locally | Powered by Ollama + ChromaDB</p>
         </div>
     </body>
     </html>
     """
-    
-    return html
+
+    return html_out
 
 
-# CLI command to start the server
 def start_server(host: str = "127.0.0.1", port: int = 8000):
     """Start the FastAPI server."""
-    print(f"🚀 Starting CodeSage Web UI at http://{host}:{port}")
-    print(f"🔒 Privacy: 100% local processing | 🤖 Model: {settings.llm_model}")
-    print(f"📚 API Docs: http://{host}:{port}/api/docs")
-    print(f"📊 Redoc: http://{host}:{port}/api/redoc")
+    print(f"Starting CodeSage Web UI at http://{host}:{port}")
+    print(f"Privacy: 100% local processing | Model: {settings.llm_model}")
+    print(f"API Docs: http://{host}:{port}/api/docs")
+    print(f"Redoc: http://{host}:{port}/api/redoc")
     print("\nPress Ctrl+C to stop the server")
-    
+
     uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":
-    from datetime import datetime
     start_server()

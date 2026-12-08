@@ -66,12 +66,13 @@ function handleFiles(files) {
     fileList.innerHTML = '';
     const fileArray = Array.from(files);
     
-    fileArray.forEach((file, index) => {
+    fileArray.forEach((file) => {
         const div = document.createElement('div');
         div.className = 'file-item';
+        const safeName = escapeHtml(file.webkitRelativePath || file.name);
         div.innerHTML = `
             <i class="fas fa-file-code"></i>
-            <span>${file.webkitRelativePath || file.name}</span>
+            <span>${safeName}</span>
             <span class="file-size">(${formatFileSize(file.size)})</span>
         `;
         fileList.appendChild(div);
@@ -247,12 +248,15 @@ function displayResults(result, subtitle = '') {
     const severityCounts = summary.severity_counts || summary.severity_distribution || {};
     severityStats.innerHTML = '';
     
+    const allowedSeverities = new Set(['critical', 'high', 'medium', 'low', 'info']);
+
     Object.entries(severityCounts).forEach(([severity, count]) => {
+        const safeSev = allowedSeverities.has(severity) ? severity : 'info';
         const stat = document.createElement('div');
         stat.className = 'severity-stat';
         stat.innerHTML = `
-            <span class="severity-badge ${severity}">${severity.toUpperCase()}</span>
-            <span class="stat-count">${count} issues</span>
+            <span class="severity-badge ${safeSev}">${escapeHtml(severity.toUpperCase())}</span>
+            <span class="stat-count">${Number(count) || 0} issues</span>
         `;
         severityStats.appendChild(stat);
     });
@@ -271,28 +275,33 @@ function displayResults(result, subtitle = '') {
     }
     
     issues.forEach(issue => {
+        const rawSeverity = String(issue.severity || 'medium').toLowerCase();
+        const safeSeverity = allowedSeverities.has(rawSeverity) ? rawSeverity : 'info';
         const issueCard = document.createElement('div');
-        issueCard.className = `issue-card ${issue.severity}`;
-        
+        issueCard.className = `issue-card ${safeSeverity}`;
+
+        const confidence = ((Number(issue.confidence) || 0) * 100).toFixed(0);
+        const line = Number(issue.line) || 0;
+
         issueCard.innerHTML = `
             <div class="issue-header">
-                <h3 class="issue-title">${issue.title}</h3>
-                <span class="severity-badge ${issue.severity}">${issue.severity.toUpperCase()}</span>
+                <h3 class="issue-title">${escapeHtml(issue.title || 'Untitled Issue')}</h3>
+                <span class="severity-badge ${safeSeverity}">${escapeHtml(safeSeverity.toUpperCase())}</span>
             </div>
             <div class="issue-meta">
-                <span><i class="fas fa-folder"></i> ${issue.file || 'unknown'}:${issue.line || 0}</span>
-                <span><i class="fas fa-tag"></i> ${issue.category || 'misc'}</span>
-                <span><i class="fas fa-chart-line"></i> ${(issue.confidence * 100).toFixed(0)}% confidence</span>
+                <span><i class="fas fa-folder"></i> ${escapeHtml(issue.file || 'unknown')}:${line}</span>
+                <span><i class="fas fa-tag"></i> ${escapeHtml(issue.category || 'misc')}</span>
+                <span><i class="fas fa-chart-line"></i> ${confidence}% confidence</span>
             </div>
-            <p class="issue-description">${issue.description || 'No description provided.'}</p>
+            <p class="issue-description">${escapeHtml(issue.description || 'No description provided.')}</p>
             ${issue.code_snippet ? `<pre class="code-snippet">${escapeHtml(issue.code_snippet)}</pre>` : ''}
             ${issue.recommendation ? `
                 <div class="recommendation">
-                    <strong>✅ Recommendation:</strong> ${issue.recommendation}
+                    <strong>✅ Recommendation:</strong> ${escapeHtml(issue.recommendation)}
                 </div>
             ` : ''}
         `;
-        
+
         issuesContainer.appendChild(issueCard);
     });
     
@@ -365,27 +374,40 @@ async function loadProjects() {
         result.projects.forEach(projectName => {
             const projectCard = document.createElement('div');
             projectCard.className = 'project-card';
-            
-            projectCard.innerHTML = `
-                <div class="project-header">
-                    <h3 class="project-name">${projectName}</h3>
-                    <div class="project-actions">
-                        <button class="btn btn-sm" onclick="runAudit('${projectName}', 'security')">
-                            <i class="fas fa-shield-alt"></i> Security
-                        </button>
-                        <button class="btn btn-sm" onclick="runAudit('${projectName}', 'full')">
-                            <i class="fas fa-search"></i> Full
-                        </button>
-                        <button class="btn btn-sm btn-outline" onclick="deleteProject('${projectName}')">
-                            <i class="fas fa-trash"></i>
-                        </button>
-                    </div>
-                </div>
-                <div class="project-stats">
-                    <span><i class="fas fa-clock"></i> Just now</span>
-                </div>
-            `;
-            
+
+            const header = document.createElement('div');
+            header.className = 'project-header';
+
+            const title = document.createElement('h3');
+            title.className = 'project-name';
+            title.textContent = projectName;
+
+            const actions = document.createElement('div');
+            actions.className = 'project-actions';
+
+            const secBtn = document.createElement('button');
+            secBtn.className = 'btn btn-sm';
+            secBtn.innerHTML = '<i class="fas fa-shield-alt"></i> Security';
+            secBtn.addEventListener('click', () => runAudit(projectName, 'security'));
+
+            const fullBtn = document.createElement('button');
+            fullBtn.className = 'btn btn-sm';
+            fullBtn.innerHTML = '<i class="fas fa-search"></i> Full';
+            fullBtn.addEventListener('click', () => runAudit(projectName, 'full'));
+
+            const delBtn = document.createElement('button');
+            delBtn.className = 'btn btn-sm btn-outline';
+            delBtn.innerHTML = '<i class="fas fa-trash"></i>';
+            delBtn.addEventListener('click', () => deleteProject(projectName));
+
+            actions.append(secBtn, fullBtn, delBtn);
+            header.append(title, actions);
+
+            const statsDiv = document.createElement('div');
+            statsDiv.className = 'project-stats';
+            statsDiv.innerHTML = '<span><i class="fas fa-clock"></i> Indexed</span>';
+
+            projectCard.append(header, statsDiv);
             projectsGrid.appendChild(projectCard);
         });
         
