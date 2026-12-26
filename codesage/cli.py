@@ -1,26 +1,26 @@
 """
 Command Line Interface for CodeSage.
 """
+import argparse
+import json
 import logging
 import sys
-import json
 from pathlib import Path
-from typing import Optional
-import argparse
 
 from rich.console import Console
-from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
+from rich.table import Table
 
+from .auditor import LLMConnectionError, get_auditor
 from .config import settings
+from .sarif import issues_to_sarif
 from .vector_store import get_vector_store
-from .auditor import get_auditor
 
 # Configure logging
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=getattr(logging, settings.log_level, logging.INFO),
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
 
@@ -81,13 +81,13 @@ def index_command(args):
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="white")
         
-        table.add_row("Project", project_name)
+        table.add_row("Project", vector_store.project_name)
         table.add_row("Files Indexed", str(stats.get("total_files", 0)))
         table.add_row("Code Chunks", str(stats.get("indexed_chunks", 0)))
-        table.add_row("Vector Database", str(settings.chroma_persist_dir / project_name))
+        table.add_row("Vector Database", str(vector_store.persist_dir))
         
         console.print(table)
-        
+
     except KeyboardInterrupt:
         console.print("\n[yellow]Indexing interrupted by user.[/yellow]")
         sys.exit(1)
@@ -105,10 +105,7 @@ def audit_command(args):
     
     try:
         auditor = get_auditor(project_name)
-        
-        # Check if project is indexed
-        vector_store = get_vector_store(project_name)
-        stats = vector_store.get_collection_stats()
+        stats = auditor.vector_store.get_collection_stats()
         
         if stats.get('total_chunks', 0) == 0:
             console.print("[yellow]Project not indexed. Please run 'codesage index' first.[/yellow]")
@@ -240,7 +237,7 @@ def audit_command(args):
                         ext = Path(file).suffix.lstrip('.')
                         syntax = Syntax(snippet, ext or "text", theme="monokai", padding=(0, 4))
                         console.print(syntax)
-                    except:
+                    except Exception:
                         console.print(f"   [cyan]{snippet}[/cyan]")
                 
                 # Recommendation
@@ -253,18 +250,24 @@ def audit_command(args):
         # Export if requested
         if args.export:
             export_path = Path(args.export)
-            export_data = {
-                "project": project_name,
-                "audit_mode": args.mode,
-                "issues": issues,
-                "summary": summary if args.mode == "project" else None
-            }
-            
-            with open(export_path, 'w', encoding='utf-8') as f:
+            if export_path.suffix.lower() == ".sarif":
+                export_data = issues_to_sarif(issues)
+            else:
+                export_data = {
+                    "project": project_name,
+                    "audit_mode": args.mode,
+                    "issues": issues,
+                    "summary": summary if args.mode == "project" else None,
+                }
+
+            with open(export_path, "w", encoding="utf-8") as f:
                 json.dump(export_data, f, indent=2)
-            
+
             console.print(f"\n[green]✓ Issues exported to: {export_path}[/green]")
         
+    except LLMConnectionError as e:
+        console.print(f"\n[red]Ollama connection error: {e}[/red]")
+        sys.exit(1)
     except KeyboardInterrupt:
         console.print("\n[yellow]Audit interrupted by user.[/yellow]")
         sys.exit(1)
@@ -436,11 +439,10 @@ Examples:
         sys.exit(1)
     
     # Execute command
-    try:
-        args.func(args)
-    except AttributeError:
+    if not hasattr(args, "func"):
         parser.print_help()
         sys.exit(1)
+    args.func(args)
 
 
 if __name__ == "__main__":

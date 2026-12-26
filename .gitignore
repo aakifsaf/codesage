@@ -1,6 +1,13 @@
-venv
+venv/
+.venv/
 .env
-codesage.*
-.codesage_data
-__pycache__
+.codesage_data/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+dist/
+build/
+evals/results/
 

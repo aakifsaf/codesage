@@ -1,10 +1,9 @@
-// CodeSage Web UI JavaScript
+// CodeSage Web UI JavaScript (100% offline, zero external dependencies)
 
-// Global state
 let currentProject = null;
 let currentAuditResults = null;
+let selectedFiles = [];
 
-// DOM Elements
 const dropArea = document.getElementById('dropArea');
 const fileInput = document.getElementById('fileInput');
 const fileList = document.getElementById('fileList');
@@ -14,73 +13,90 @@ const resultsSection = document.getElementById('resultsSection');
 const issuesContainer = document.getElementById('issuesContainer');
 const severityStats = document.getElementById('severityStats');
 const resultsSubtitle = document.getElementById('resultsSubtitle');
+const queryProjectSelect = document.getElementById('queryProjectSelect');
 
-// Initialize
 document.addEventListener('DOMContentLoaded', () => {
     setupDragAndDrop();
+    setupEventListeners();
     loadProjects();
     checkHealth();
 });
 
-// Setup drag and drop
+function setupEventListeners() {
+    document.getElementById('uploadProjectBtn').addEventListener('click', uploadProject);
+    document.getElementById('clearFilesBtn').addEventListener('click', clearSelectedFiles);
+    document.getElementById('analyzeSingleBtn').addEventListener('click', analyzeSingleFile);
+    document.getElementById('runCustomQueryBtn').addEventListener('click', runCustomQueryAudit);
+    document.getElementById('exportJsonBtn').addEventListener('click', () => exportResults('json'));
+    document.getElementById('exportHtmlBtn').addEventListener('click', () => exportResults('html'));
+    document.getElementById('exportSarifBtn').addEventListener('click', () => exportResults('sarif'));
+
+    const navToggle = document.getElementById('navToggle');
+    const navLinks = document.getElementById('navLinks');
+    if (navToggle && navLinks) {
+        navToggle.addEventListener('click', () => {
+            const isOpen = navLinks.classList.toggle('open');
+            navToggle.setAttribute('aria-expanded', String(isOpen));
+        });
+    }
+}
+
 function setupDragAndDrop() {
     dropArea.addEventListener('click', () => fileInput.click());
-    
-    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
-        dropArea.addEventListener(eventName, preventDefaults, false);
+    dropArea.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            fileInput.click();
+        }
     });
-    
-    function preventDefaults(e) {
-        e.preventDefault();
-        e.stopPropagation();
-    }
-    
-    ['dragenter', 'dragover'].forEach(eventName => {
-        dropArea.addEventListener(eventName, () => {
-            dropArea.classList.add('dragover');
+
+    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach((eventName) => {
+        dropArea.addEventListener(eventName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
         }, false);
     });
-    
-    ['dragleave', 'drop'].forEach(eventName => {
-        dropArea.addEventListener(eventName, () => {
-            dropArea.classList.remove('dragover');
-        }, false);
+
+    ['dragenter', 'dragover'].forEach((eventName) => {
+        dropArea.addEventListener(eventName, () => dropArea.classList.add('dragover'), false);
     });
-    
-    dropArea.addEventListener('drop', handleDrop, false);
-    fileInput.addEventListener('change', handleFileSelect, false);
-}
 
-function handleDrop(e) {
-    const dt = e.dataTransfer;
-    const files = dt.files;
-    handleFiles(files);
-}
+    ['dragleave', 'drop'].forEach((eventName) => {
+        dropArea.addEventListener(eventName, () => dropArea.classList.remove('dragover'), false);
+    });
 
-function handleFileSelect(e) {
-    const files = e.target.files;
-    handleFiles(files);
+    dropArea.addEventListener('drop', (e) => {
+        handleFiles(e.dataTransfer.files);
+    }, false);
+    fileInput.addEventListener('change', (e) => {
+        handleFiles(e.target.files);
+    }, false);
 }
 
 function handleFiles(files) {
+    selectedFiles = Array.from(files);
     fileList.innerHTML = '';
-    const fileArray = Array.from(files);
-    
-    fileArray.forEach((file) => {
+
+    selectedFiles.forEach((file) => {
         const div = document.createElement('div');
         div.className = 'file-item';
-        const safeName = escapeHtml(file.webkitRelativePath || file.name);
-        div.innerHTML = `
-            <i class="fas fa-file-code"></i>
-            <span>${safeName}</span>
-            <span class="file-size">(${formatFileSize(file.size)})</span>
-        `;
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = file.webkitRelativePath || file.name;
+        const sizeSpan = document.createElement('span');
+        sizeSpan.className = 'file-size';
+        sizeSpan.textContent = `(${formatFileSize(file.size)})`;
+        div.append(nameSpan, sizeSpan);
         fileList.appendChild(div);
     });
-    
-    if (fileArray.length > 0) {
-        fileList.style.display = 'block';
-    }
+
+    fileList.style.display = selectedFiles.length > 0 ? 'block' : 'none';
+}
+
+function clearSelectedFiles() {
+    selectedFiles = [];
+    fileInput.value = '';
+    fileList.innerHTML = '';
+    fileList.style.display = 'none';
 }
 
 function formatFileSize(bytes) {
@@ -88,166 +104,164 @@ function formatFileSize(bytes) {
     const k = 1024;
     const sizes = ['Bytes', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
-// Upload project
+async function parseErrorDetail(response, fallback) {
+    try {
+        const data = await response.json();
+        return data.detail || data.message || fallback;
+    } catch {
+        return `${fallback} (HTTP ${response.status})`;
+    }
+}
+
 async function uploadProject() {
-    const projectName = document.getElementById('projectName').value;
-    const files = fileInput.files;
-    
+    const projectName = document.getElementById('projectName').value.trim();
+
     if (!projectName) {
-        alert('Please enter a project name');
+        showNotification('Please enter a project name', 'error');
         return;
     }
-    
-    if (files.length === 0) {
-        alert('Please select files to upload');
+    if (selectedFiles.length === 0) {
+        showNotification('Please select or drop files to upload', 'error');
         return;
     }
-    
+
     const formData = new FormData();
     formData.append('project_name', projectName);
-    
-    for (let i = 0; i < files.length; i++) {
-        formData.append('files', files[i]);
-    }
-    
-    // Show progress
+    selectedFiles.forEach((file) => {
+        const relName = file.webkitRelativePath || file.name;
+        formData.append('files', file, relName);
+    });
+
     const progressContainer = document.getElementById('progressContainer');
     const progressBar = document.getElementById('progressBar');
     const progressText = document.getElementById('progressText');
-    
+
     progressContainer.style.display = 'block';
-    progressBar.style.width = '0%';
-    progressText.textContent = 'Uploading files...';
-    
+    progressBar.style.width = '35%';
+    progressText.textContent = `Uploading & indexing ${selectedFiles.length} file(s)...`;
+
     try {
-        // Simulate progress
-        let progress = 0;
-        const interval = setInterval(() => {
-            progress += 10;
-            progressBar.style.width = progress + '%';
-            if (progress >= 90) clearInterval(interval);
-        }, 200);
-        
         const response = await fetch('/api/projects', {
             method: 'POST',
-            body: formData
+            body: formData,
         });
-        
-        clearInterval(interval);
+
+        if (!response.ok) {
+            throw new Error(await parseErrorDetail(response, 'Failed to index project'));
+        }
+
+        const result = await response.json();
         progressBar.style.width = '100%';
         progressText.textContent = 'Indexing complete!';
-        
-        const result = await response.json();
-        
-        if (result.success) {
-            showNotification('✅ Project indexed successfully!', 'success');
-            loadProjects();
-            
-            // Run initial audit
-            setTimeout(() => runAudit(projectName, 'security'), 1000);
-        } else {
-            showNotification('❌ Failed to index project', 'error');
-        }
-        
-        setTimeout(() => {
-            progressContainer.style.display = 'none';
-        }, 2000);
-        
+        showNotification('Project indexed successfully!', 'success');
+        await loadProjects();
+        setTimeout(() => runAudit(projectName, 'security'), 400);
     } catch (error) {
         console.error('Upload error:', error);
-        showNotification('❌ Upload failed: ' + error.message, 'error');
-        progressContainer.style.display = 'none';
+        showNotification(`Upload failed: ${error.message}`, 'error');
+    } finally {
+        setTimeout(() => {
+            progressContainer.style.display = 'none';
+        }, 1500);
     }
 }
 
-// Analyze single file
 async function analyzeSingleFile() {
-    const fileInput = document.getElementById('singleFile');
+    const singleFileInput = document.getElementById('singleFile');
     const auditType = document.getElementById('auditType').value;
-    
-    if (!fileInput.files[0]) {
-        alert('Please select a file to analyze');
+
+    if (!singleFileInput.files[0]) {
+        showNotification('Please select a file to analyze', 'error');
         return;
     }
-    
+
     const formData = new FormData();
-    formData.append('file', fileInput.files[0]);
+    formData.append('file', singleFileInput.files[0]);
     formData.append('audit_type', auditType);
-    
+
     showLoading('Analyzing file...');
-    
+
     try {
         const response = await fetch('/api/analyze-file', {
             method: 'POST',
-            body: formData
+            body: formData,
         });
-        
-        const result = await response.json();
-        
-        if (result.success) {
-            currentAuditResults = result;
-            displayResults(result);
-            showNotification('✅ Analysis complete!', 'success');
-        } else {
-            showNotification('❌ Analysis failed', 'error');
+        if (!response.ok) {
+            throw new Error(await parseErrorDetail(response, 'Analysis failed'));
         }
-        
+        const result = await response.json();
+        currentProject = null;
+        currentAuditResults = result;
+        displayResults(result, `${result.filename} - ${auditType} audit`);
+        showNotification('Analysis complete!', 'success');
     } catch (error) {
         console.error('Analysis error:', error);
-        showNotification('❌ Analysis failed: ' + error.message, 'error');
+        showNotification(`Analysis failed: ${error.message}`, 'error');
+    } finally {
+        hideLoading();
     }
-    
-    hideLoading();
 }
 
-// Run audit on project
-async function runAudit(projectName, auditType = 'security') {
-    showLoading(`Running ${auditType} audit...`);
-    
+async function runCustomQueryAudit() {
+    const projectName = queryProjectSelect.value;
+    const customQuery = document.getElementById('customQuery').value.trim();
+    const auditType = document.getElementById('auditType').value;
+
+    if (!projectName) {
+        showNotification('Select a target project first', 'error');
+        return;
+    }
+    if (!customQuery) {
+        showNotification('Enter a code snippet or question to audit', 'error');
+        return;
+    }
+
+    await runAudit(projectName, auditType === 'full' ? 'custom' : auditType, customQuery);
+}
+
+async function runAudit(projectName, auditType = 'security', customQuery = null) {
+    showLoading(`Running ${auditType} audit on ${projectName}...`);
+
     const formData = new FormData();
     formData.append('project_name', projectName);
     formData.append('audit_type', auditType);
-    
+    if (customQuery) {
+        formData.append('custom_query', customQuery);
+    }
+
     try {
         const response = await fetch('/api/audit', {
             method: 'POST',
-            body: formData
+            body: formData,
         });
-        
-        const result = await response.json();
-        
-        if (result.success) {
-            currentProject = projectName;
-            currentAuditResults = result.result;
-            displayResults(result.result, `${projectName} - ${auditType} audit`);
-            showNotification('✅ Audit complete!', 'success');
-        } else {
-            showNotification('❌ Audit failed', 'error');
+        if (!response.ok) {
+            throw new Error(await parseErrorDetail(response, 'Audit failed'));
         }
-        
+        const result = await response.json();
+        currentProject = projectName;
+        currentAuditResults = result.result;
+        displayResults(result.result, `${projectName} - ${auditType} audit`);
+        showNotification('Audit complete!', 'success');
     } catch (error) {
         console.error('Audit error:', error);
-        showNotification('❌ Audit failed: ' + error.message, 'error');
+        showNotification(`Audit failed: ${error.message}`, 'error');
+    } finally {
+        hideLoading();
     }
-    
-    hideLoading();
 }
 
-// Display results
 function displayResults(result, subtitle = '') {
     resultsSection.style.display = 'block';
     resultsSubtitle.textContent = subtitle || 'Audit Results';
-    
+
     const issues = result.issues || [];
     const summary = result.summary || {};
-    
-    // Display severity stats
     const severityCounts = summary.severity_counts || summary.severity_distribution || {};
     severityStats.innerHTML = '';
-    
+
     const allowedSeverities = new Set(['critical', 'high', 'medium', 'low', 'info']);
 
     Object.entries(severityCounts).forEach(([severity, count]) => {
@@ -260,21 +274,19 @@ function displayResults(result, subtitle = '') {
         `;
         severityStats.appendChild(stat);
     });
-    
-    // Display issues
+
     issuesContainer.innerHTML = '';
-    
+
     if (issues.length === 0) {
         issuesContainer.innerHTML = `
             <div class="empty-state">
-                <i class="fas fa-check-circle"></i>
-                <p>✅ No issues found! Your code looks clean and secure.</p>
+                <p>No issues found! Your code looks clean and secure.</p>
             </div>
         `;
         return;
     }
-    
-    issues.forEach(issue => {
+
+    issues.forEach((issue) => {
         const rawSeverity = String(issue.severity || 'medium').toLowerCase();
         const safeSeverity = allowedSeverities.has(rawSeverity) ? rawSeverity : 'info';
         const issueCard = document.createElement('div');
@@ -289,53 +301,69 @@ function displayResults(result, subtitle = '') {
                 <span class="severity-badge ${safeSeverity}">${escapeHtml(safeSeverity.toUpperCase())}</span>
             </div>
             <div class="issue-meta">
-                <span><i class="fas fa-folder"></i> ${escapeHtml(issue.file || 'unknown')}:${line}</span>
-                <span><i class="fas fa-tag"></i> ${escapeHtml(issue.category || 'misc')}</span>
-                <span><i class="fas fa-chart-line"></i> ${confidence}% confidence</span>
+                <span>File: ${escapeHtml(issue.file || 'unknown')}:${line}</span>
+                <span>Category: ${escapeHtml(issue.category || 'misc')}</span>
+                <span>Confidence: ${confidence}%</span>
             </div>
             <p class="issue-description">${escapeHtml(issue.description || 'No description provided.')}</p>
             ${issue.code_snippet ? `<pre class="code-snippet">${escapeHtml(issue.code_snippet)}</pre>` : ''}
             ${issue.recommendation ? `
                 <div class="recommendation">
-                    <strong>✅ Recommendation:</strong> ${escapeHtml(issue.recommendation)}
+                    <strong>Recommendation:</strong> ${escapeHtml(issue.recommendation)}
                 </div>
             ` : ''}
         `;
 
         issuesContainer.appendChild(issueCard);
     });
-    
-    // Scroll to results
+
     resultsSection.scrollIntoView({ behavior: 'smooth' });
 }
 
-// Export results
 async function exportResults(format) {
-    if (!currentProject) {
-        showNotification('❌ No project selected', 'error');
+    if (!currentProject && !currentAuditResults) {
+        showNotification('No audit results to export', 'error');
         return;
     }
-    
+
+    // Export single-file / in-memory results directly when no project is active
+    if (!currentProject && currentAuditResults) {
+        if (format === 'json') {
+            downloadBlob(JSON.stringify(currentAuditResults, null, 2), 'codesage-single-file.json', 'application/json');
+            showNotification('Report exported as JSON', 'success');
+        } else {
+            showNotification('HTML export is supported for indexed projects', 'info');
+        }
+        return;
+    }
+
     try {
-        const response = await fetch(`/api/export/${currentProject}?format=${format}`);
-        
+        const url = `/api/export/${encodeURIComponent(currentProject)}?format=${encodeURIComponent(format)}`;
+        const response = await fetch(url);
+        if (!response.ok) {
+            throw new Error(await parseErrorDetail(response, 'Export failed'));
+        }
+
         if (format === 'json') {
             const data = await response.json();
-            downloadJSON(data, `codesage-audit-${currentProject}.json`);
+            downloadBlob(JSON.stringify(data, null, 2), `codesage-audit-${currentProject}.json`, 'application/json');
+        } else if (format === 'sarif') {
+            const data = await response.json();
+            downloadBlob(JSON.stringify(data, null, 2), `codesage-audit-${currentProject}.sarif`, 'application/sarif+json');
         } else if (format === 'html') {
             const html = await response.text();
-            downloadHTML(html, `codesage-report-${currentProject}.html`);
+            downloadBlob(html, `codesage-report-${currentProject}.html`, 'text/html');
         }
-        
-        showNotification(`✅ Report exported as ${format.toUpperCase()}`, 'success');
+
+        showNotification(`Report exported as ${format.toUpperCase()}`, 'success');
     } catch (error) {
         console.error('Export error:', error);
-        showNotification('❌ Export failed', 'error');
+        showNotification(`Export failed: ${error.message}`, 'error');
     }
 }
 
-function downloadJSON(data, filename) {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+function downloadBlob(content, filename, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -346,32 +374,28 @@ function downloadJSON(data, filename) {
     URL.revokeObjectURL(url);
 }
 
-function downloadHTML(html, filename) {
-    const blob = new Blob([html], { type: 'text/html' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-}
-
-// Load projects
 async function loadProjects() {
     try {
         const response = await fetch('/api/projects');
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
         const result = await response.json();
-        
+
         projectsGrid.innerHTML = '';
-        
+        queryProjectSelect.innerHTML = '<option value="">-- Select an indexed project --</option>';
+
         if (result.projects.length === 0) {
             projectsGrid.appendChild(emptyProjects.cloneNode(true));
             return;
         }
-        
-        result.projects.forEach(projectName => {
+
+        result.projects.forEach((projectName) => {
+            const opt = document.createElement('option');
+            opt.value = projectName;
+            opt.textContent = projectName;
+            queryProjectSelect.appendChild(opt);
+
             const projectCard = document.createElement('div');
             projectCard.className = 'project-card';
 
@@ -387,17 +411,21 @@ async function loadProjects() {
 
             const secBtn = document.createElement('button');
             secBtn.className = 'btn btn-sm';
-            secBtn.innerHTML = '<i class="fas fa-shield-alt"></i> Security';
+            secBtn.type = 'button';
+            secBtn.textContent = 'Security';
             secBtn.addEventListener('click', () => runAudit(projectName, 'security'));
 
             const fullBtn = document.createElement('button');
             fullBtn.className = 'btn btn-sm';
-            fullBtn.innerHTML = '<i class="fas fa-search"></i> Full';
+            fullBtn.type = 'button';
+            fullBtn.textContent = 'Full';
             fullBtn.addEventListener('click', () => runAudit(projectName, 'full'));
 
             const delBtn = document.createElement('button');
             delBtn.className = 'btn btn-sm btn-outline';
-            delBtn.innerHTML = '<i class="fas fa-trash"></i>';
+            delBtn.type = 'button';
+            delBtn.setAttribute('aria-label', `Delete ${projectName}`);
+            delBtn.textContent = 'Delete';
             delBtn.addEventListener('click', () => deleteProject(projectName));
 
             actions.append(secBtn, fullBtn, delBtn);
@@ -405,34 +433,33 @@ async function loadProjects() {
 
             const statsDiv = document.createElement('div');
             statsDiv.className = 'project-stats';
-            statsDiv.innerHTML = '<span><i class="fas fa-clock"></i> Indexed</span>';
+            statsDiv.textContent = 'Status: Indexed locally';
 
             projectCard.append(header, statsDiv);
             projectsGrid.appendChild(projectCard);
         });
-        
     } catch (error) {
         console.error('Failed to load projects:', error);
     }
 }
 
-// Delete project
 async function deleteProject(projectName) {
     if (!confirm(`Delete project "${projectName}"? This will remove all indexed data.`)) {
         return;
     }
-    
+
     try {
-        const response = await fetch(`/api/projects/${projectName}`, {
-            method: 'DELETE'
+        const response = await fetch(`/api/projects/${encodeURIComponent(projectName)}`, {
+            method: 'DELETE',
         });
-        
+        if (!response.ok) {
+            throw new Error(await parseErrorDetail(response, 'Failed to delete project'));
+        }
         const result = await response.json();
-        
+
         if (result.success) {
-            showNotification('✅ Project deleted', 'success');
-            loadProjects();
-            
+            showNotification('Project deleted', 'success');
+            await loadProjects();
             if (currentProject === projectName) {
                 currentProject = null;
                 resultsSection.style.display = 'none';
@@ -440,13 +467,11 @@ async function deleteProject(projectName) {
         }
     } catch (error) {
         console.error('Delete error:', error);
-        showNotification('❌ Failed to delete project', 'error');
+        showNotification(`Delete failed: ${error.message}`, 'error');
     }
 }
 
-// Utility functions
 function showNotification(message, type = 'info') {
-    // Create notification element
     const notification = document.createElement('div');
     notification.className = `notification ${type}`;
     notification.textContent = message;
@@ -462,9 +487,9 @@ function showNotification(message, type = 'info') {
         z-index: 10000;
         animation: slideIn 0.3s ease;
     `;
-    
+
     document.body.appendChild(notification);
-    
+
     setTimeout(() => {
         notification.style.animation = 'slideOut 0.3s ease';
         setTimeout(() => notification.remove(), 300);
@@ -472,34 +497,27 @@ function showNotification(message, type = 'info') {
 }
 
 function showLoading(message) {
-    // Simple loading indicator
+    hideLoading();
     const loading = document.createElement('div');
     loading.id = 'loading';
+    loading.className = 'loading-overlay';
     loading.innerHTML = `
-        <div style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(255,255,255,0.9); display: flex; justify-content: center; align-items: center; z-index: 9999;">
-            <div style="text-align: center;">
-                <div class="spinner" style="border: 4px solid #f3f3f3; border-top: 4px solid #667eea; border-radius: 50%; width: 50px; height: 50px; animation: spin 1s linear infinite; margin: 0 auto 20px;"></div>
-                <p>${message}</p>
-            </div>
+        <div class="loading-box">
+            <div class="spinner"></div>
+            <p id="loadingMessage"></p>
         </div>
-        <style>
-            @keyframes spin {
-                0% { transform: rotate(0deg); }
-                100% { transform: rotate(360deg); }
-            }
-        </style>
     `;
+    loading.querySelector('#loadingMessage').textContent = message;
     document.body.appendChild(loading);
 }
 
 function hideLoading() {
-    const loading = document.getElementById('loading');
-    if (loading) loading.remove();
+    document.querySelectorAll('#loading').forEach((el) => el.remove());
 }
 
 function escapeHtml(text) {
     const div = document.createElement('div');
-    div.textContent = text;
+    div.textContent = String(text ?? '');
     return div.innerHTML;
 }
 
@@ -508,7 +526,7 @@ async function checkHealth() {
         const response = await fetch('/api/health');
         const health = await response.json();
         console.log('CodeSage Health:', health);
-    } catch (error) {
+    } catch {
         console.warn('Health check failed - server may not be running');
     }
 }

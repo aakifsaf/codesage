@@ -2,54 +2,66 @@
 FastAPI Web UI for CodeSage - Privacy-First AI Code Auditor
 """
 from datetime import datetime
-import hashlib
 import html
+import json
 import logging
-import os
 import re
 import shutil
 import tempfile
+import threading
+import uuid
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import uvicorn
 
-from ..auditor import get_auditor
-from ..vector_store import get_vector_store
+from ..auditor import LLMConnectionError, get_auditor
 from ..config import settings
+from ..sarif import issues_to_sarif
+from ..vector_store import get_vector_store
 
 logger = logging.getLogger(__name__)
 
 MAX_FILES_PER_UPLOAD = 500
-MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MB per file
+MAX_FILE_SIZE_BYTES = settings.max_file_size_bytes
+MAX_TOTAL_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB aggregate per upload
 PROJECT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,49}$")
 
-# Initialize FastAPI app
 app = FastAPI(
     title="CodeSage",
     description="Privacy-First AI Semantic Code Auditor",
-    version="0.1.0",
+    version="0.2.0",
     docs_url="/api/docs",
-    redoc_url="/api/redoc"
+    redoc_url="/api/redoc",
 )
 
-# Mount static files
 static_dir = Path(__file__).parent / "static"
 static_dir.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
-# Setup templates
 templates_dir = Path(__file__).parent / "templates"
 templates_dir.mkdir(exist_ok=True)
 templates = Jinja2Templates(directory=templates_dir)
 
-# In-memory cache of project metadata (supplemented by persisted ChromaDB dirs on disk)
+_state_lock = threading.Lock()
 active_projects: Dict[str, Dict[str, Any]] = {}
+cached_reports: Dict[str, Dict[str, Any]] = {}
+_store_cache: Dict[str, Any] = {}
+
+
+def _get_cached_store(project_name: str):
+    """Return a cached CodeVectorStore instance per project under _state_lock."""
+    with _state_lock:
+        store = _store_cache.get(project_name)
+        if store is None:
+            store = get_vector_store(project_name)
+            _store_cache[project_name] = store
+        return store
 
 
 def _validate_project_name(project_name: str) -> str:
@@ -57,7 +69,7 @@ def _validate_project_name(project_name: str) -> str:
     if not project_name or not PROJECT_NAME_PATTERN.match(project_name):
         raise HTTPException(
             status_code=400,
-            detail="Invalid project name. Use 1-50 alphanumeric characters, '-' or '_' starting with a letter/digit."
+            detail="Invalid project name. Use 1-50 alphanumeric characters, '-' or '_' starting with a letter/digit.",
         )
     return project_name
 
@@ -66,7 +78,6 @@ def _safe_upload_path(base_dir: Path, raw_filename: Optional[str]) -> Path:
     """Resolve an uploaded filename safely inside base_dir, rejecting path traversal."""
     if not raw_filename:
         raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
-    # Normalize Windows/POSIX separators and strip leading slashes/drive prefixes
     cleaned = raw_filename.replace("\\", "/").lstrip("/")
     base_resolved = base_dir.resolve()
     target = (base_resolved / cleaned).resolve()
@@ -75,9 +86,28 @@ def _safe_upload_path(base_dir: Path, raw_filename: Optional[str]) -> Path:
     return target
 
 
+async def _read_bounded_upload(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an UploadFile in chunks, failing fast if it exceeds max_bytes."""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File '{Path(upload.filename or 'upload').name}' exceeds max size of {max_bytes // (1024 * 1024)} MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _list_persisted_projects() -> List[str]:
     """Return sorted project names found in memory or persisted under chroma_persist_dir."""
-    names = set(active_projects.keys())
+    with _state_lock:
+        names = set(active_projects.keys())
     persist_root = settings.chroma_persist_dir
     if persist_root and persist_root.exists():
         for entry in persist_root.iterdir():
@@ -87,12 +117,33 @@ def _list_persisted_projects() -> List[str]:
 
 
 def _project_exists(project_name: str) -> bool:
-    if project_name in active_projects:
-        return True
+    with _state_lock:
+        if project_name in active_projects:
+            return True
     persist_root = settings.chroma_persist_dir
-    if persist_root and (persist_root / project_name).is_dir():
-        return True
-    return False
+    return bool(persist_root and (persist_root / project_name).is_dir())
+
+
+def _save_cached_report(project_name: str, report: Dict[str, Any]) -> None:
+    """Persist latest audit report in memory and on disk so exports never re-run the LLM."""
+    with _state_lock:
+        cached_reports[project_name] = report
+    settings.ensure_dirs()
+    if settings.reports_dir:
+        report_path = (settings.reports_dir / f"{project_name}.json").resolve()
+        if report_path.is_relative_to(settings.reports_dir.resolve()):
+            report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+def _load_cached_report(project_name: str) -> Optional[Dict[str, Any]]:
+    with _state_lock:
+        if project_name in cached_reports:
+            return cached_reports[project_name]
+    if settings.reports_dir:
+        report_path = (settings.reports_dir / f"{project_name}.json").resolve()
+        if report_path.is_relative_to(settings.reports_dir.resolve()) and report_path.is_file():
+            return json.loads(report_path.read_text(encoding="utf-8"))
+    return None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -100,7 +151,7 @@ def home(request: Request):
     """Home page with upload form."""
     return templates.TemplateResponse(
         "index.html",
-        {"request": request, "title": "CodeSage - Privacy-First AI Code Auditor"}
+        {"request": request, "title": "CodeSage - Privacy-First AI Code Auditor"},
     )
 
 
@@ -110,46 +161,50 @@ def health_check():
     return {
         "status": "healthy",
         "service": "codesage",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "llm_model": settings.llm_model,
-        "privacy": "100% local processing"
+        "privacy": "100% local processing",
     }
 
 
 @app.post("/api/projects")
 async def create_project(
     project_name: str = Form(...),
-    files: List[UploadFile] = File(...)
+    files: List[UploadFile] = File(...),
 ):
     """Create or update a project by uploading code files."""
     _validate_project_name(project_name)
     if len(files) > MAX_FILES_PER_UPLOAD:
-        raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_FILES_PER_UPLOAD}).")
+        raise HTTPException(
+            status_code=400, detail=f"Too many files (max {MAX_FILES_PER_UPLOAD})."
+        )
 
     temp_dir = Path(tempfile.mkdtemp(prefix="codesage_upload_"))
     try:
+        total_upload_bytes = 0
         for file in files:
             target_path = _safe_upload_path(temp_dir, file.filename)
-            content = await file.read()
-            if len(content) > MAX_FILE_SIZE_BYTES:
+            content = await _read_bounded_upload(file, MAX_FILE_SIZE_BYTES)
+            total_upload_bytes += len(content)
+            if total_upload_bytes > MAX_TOTAL_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"File '{Path(file.filename).name}' exceeds max size of {MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+                    detail=f"Total upload size exceeds {MAX_TOTAL_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
                 )
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_bytes(content)
 
         def _index():
-            vector_store = get_vector_store(project_name)
+            vector_store = _get_cached_store(project_name)
             return vector_store.index_project(temp_dir, clear_existing=False)
 
         stats = await run_in_threadpool(_index)
-
-        active_projects[project_name] = {
-            "name": project_name,
-            "indexed_at": datetime.now().timestamp(),
-            "stats": stats,
-        }
+        with _state_lock:
+            active_projects[project_name] = {
+                "name": project_name,
+                "indexed_at": datetime.now().timestamp(),
+                "stats": stats,
+            }
 
         return {
             "success": True,
@@ -170,7 +225,7 @@ async def create_project(
 def run_audit(
     project_name: str = Form(...),
     audit_type: str = Form("security"),
-    custom_query: Optional[str] = Form(None)
+    custom_query: Optional[str] = Form(None),
 ):
     """Run an audit on an indexed project."""
     _validate_project_name(project_name)
@@ -181,7 +236,9 @@ def run_audit(
         auditor = get_auditor(project_name)
 
         if custom_query:
-            issues = auditor.audit_query(custom_query, audit_type if audit_type != "custom" else None)
+            issues = auditor.audit_query(
+                custom_query, audit_type if audit_type != "custom" else None
+            )
             result = {
                 "audit_type": "custom_query",
                 "query": custom_query,
@@ -205,12 +262,15 @@ def run_audit(
                 },
             }
 
+        _save_cached_report(project_name, result)
         return {
             "success": True,
             "project": project_name,
             "audit_type": audit_type,
             "result": result,
         }
+    except LLMConnectionError as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except HTTPException:
         raise
     except Exception:
@@ -225,14 +285,16 @@ def get_project_info(project_name: str):
     if not _project_exists(project_name):
         raise HTTPException(status_code=404, detail="Project not found")
 
-    vector_store = get_vector_store(project_name)
+    vector_store = _get_cached_store(project_name)
     stats = vector_store.get_collection_stats()
+    with _state_lock:
+        info = active_projects.get(project_name, {"name": project_name, "stats": stats})
 
     return {
         "project": project_name,
         "active": True,
         "stats": stats,
-        "info": active_projects.get(project_name, {"name": project_name, "stats": stats}),
+        "info": info,
     }
 
 
@@ -240,29 +302,30 @@ def get_project_info(project_name: str):
 def list_projects():
     """List all indexed projects."""
     projects = _list_persisted_projects()
-    return {
-        "projects": projects,
-        "count": len(projects),
-    }
+    return {"projects": projects, "count": len(projects)}
 
 
 @app.delete("/api/projects/{project_name}")
 def delete_project(project_name: str):
-    """Delete a project and its index."""
+    """Delete a project, its index, and any cached reports."""
     _validate_project_name(project_name)
     try:
         if _project_exists(project_name):
-            vector_store = get_vector_store(project_name)
+            vector_store = _get_cached_store(project_name)
             vector_store.clear_index()
+            with _state_lock:
+                _store_cache.pop(project_name, None)
+                active_projects.pop(project_name, None)
+                cached_reports.pop(project_name, None)
             persist_dir = (settings.chroma_persist_dir.resolve() / project_name).resolve()
             if persist_dir.is_relative_to(settings.chroma_persist_dir.resolve()) and persist_dir.exists():
                 shutil.rmtree(persist_dir, ignore_errors=True)
-            active_projects.pop(project_name, None)
+            if settings.reports_dir:
+                report_path = settings.reports_dir / f"{project_name}.json"
+                if report_path.exists():
+                    report_path.unlink(missing_ok=True)
 
-        return {
-            "success": True,
-            "message": f"Project '{project_name}' deleted",
-        }
+        return {"success": True, "message": f"Project '{project_name}' deleted"}
     except HTTPException:
         raise
     except Exception:
@@ -273,17 +336,14 @@ def delete_project(project_name: str):
 @app.post("/api/analyze-file")
 async def analyze_single_file(
     file: UploadFile = File(...),
-    audit_type: str = Form("security")
+    audit_type: str = Form("security"),
 ):
     """Analyze a single file without creating a persistent project."""
     safe_name = Path(file.filename or "snippet.py").name
-    content_bytes = await file.read()
-    if len(content_bytes) > MAX_FILE_SIZE_BYTES:
-        raise HTTPException(status_code=400, detail="Uploaded file exceeds maximum allowed size.")
-
+    content_bytes = await _read_bounded_upload(file, MAX_FILE_SIZE_BYTES)
     file_content = content_bytes.decode("utf-8", errors="replace")
-    project_hash = hashlib.sha256(safe_name.encode("utf-8")).hexdigest()[:8]
-    temp_project = f"temp_{project_hash}"
+
+    temp_project = f"temp_{uuid.uuid4().hex[:12]}"
     temp_dir = Path(tempfile.mkdtemp(prefix="codesage_single_"))
 
     try:
@@ -295,10 +355,12 @@ async def analyze_single_file(
             try:
                 vector_store.index_project(temp_dir, clear_existing=True)
                 auditor = get_auditor(temp_project)
-                query = f"File: {safe_name}\n\nContent:\n{file_content[:2000]}"
-                return auditor.audit_query(query, audit_type)
+                query = f"File: {safe_name}\n\nContent:\n{file_content[:4000]}"
+                category = None if audit_type == "full" else audit_type
+                return auditor.audit_query(query, category, exclude_source=safe_name)
             finally:
                 vector_store.clear_index()
+                shutil.rmtree(vector_store.persist_dir, ignore_errors=True)
 
         issues = await run_in_threadpool(_analyze)
 
@@ -312,6 +374,8 @@ async def analyze_single_file(
                 "severity_counts": count_severities(issues),
             },
         }
+    except LLMConnectionError as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except HTTPException:
         raise
     except Exception:
@@ -323,19 +387,27 @@ async def analyze_single_file(
 
 @app.get("/api/export/{project_name}")
 def export_results(project_name: str, format: str = "json"):
-    """Export audit results in JSON or HTML format."""
+    """Export the latest cached audit results (or run once if none cached)."""
     _validate_project_name(project_name)
     if not _project_exists(project_name):
         raise HTTPException(status_code=404, detail="Project not found")
 
-    auditor = get_auditor(project_name)
-    result = auditor.full_project_audit(sample_files=5)
+    result = _load_cached_report(project_name)
+    if result is None:
+        try:
+            auditor = get_auditor(project_name)
+            result = auditor.full_project_audit(sample_files=5)
+            _save_cached_report(project_name, result)
+        except LLMConnectionError as e:
+            raise HTTPException(status_code=503, detail=str(e))
 
     if format == "json":
         return JSONResponse(content=result)
     if format == "html":
-        html_content = generate_html_report(result, project_name)
-        return HTMLResponse(content=html_content)
+        return HTMLResponse(content=generate_html_report(result, project_name))
+    if format == "sarif":
+        sarif_doc = issues_to_sarif(result.get("issues", []))
+        return JSONResponse(content=sarif_doc, media_type="application/sarif+json")
     raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
 
 
@@ -343,7 +415,7 @@ def count_severities(issues: List[Dict[str, Any]]) -> Dict[str, int]:
     """Count issues by severity."""
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for issue in issues:
-        severity = issue.get("severity", "medium")
+        severity = str(issue.get("severity", "medium")).lower()
         if severity in counts:
             counts[severity] += 1
     return counts
@@ -393,13 +465,13 @@ def generate_html_report(result: Dict[str, Any], project_name: str) -> str:
             <p>Total Issues Found: {len(issues)}</p>
     """
 
-    if "severity_distribution" in summary:
-        for severity, count in summary["severity_distribution"].items():
-            sev_class = severity if severity in allowed_severities else "info"
-            html_out += (
-                f'<span class="severity-badge {sev_class}-badge">'
-                f'{html.escape(str(severity))}: {int(count)}</span> '
-            )
+    sev_dist = summary.get("severity_distribution") or summary.get("severity_counts") or {}
+    for severity, count in sev_dist.items():
+        sev_class = severity if severity in allowed_severities else "info"
+        html_out += (
+            f'<span class="severity-badge {sev_class}-badge">'
+            f'{html.escape(str(severity))}: {int(count)}</span> '
+        )
 
     html_out += "</div>"
 
@@ -412,7 +484,10 @@ def generate_html_report(result: Dict[str, Any], project_name: str) -> str:
             category = html.escape(str(issue.get("category", "misc")))
             file_name = html.escape(str(issue.get("file", "unknown")))
             line_num = html.escape(str(issue.get("line", 0)))
-            confidence = float(issue.get("confidence", 0.5)) * 100
+            try:
+                confidence = min(max(float(issue.get("confidence", 0.5)), 0.0), 1.0) * 100
+            except (TypeError, ValueError):
+                confidence = 50.0
             description = html.escape(str(issue.get("description", "")))
 
             html_out += f"""

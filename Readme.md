@@ -9,13 +9,13 @@ CodeSage operates **100% offline** - no sensitive intellectual property ever lea
 
 ## ✨ Features
 
-- **Absolute Privacy**: All analysis happens locally via Ollama and ChromaDB
-- **Semantic Understanding**: Goes beyond syntax to understand code intent
-- **Multi-Category Audits**: Security, Performance, Maintainability, Best Practices, Architecture
-- **Rich CLI Interface**: Beautiful terminal output with syntax highlighting
-- **Zero API Costs**: No cloud LLM fees, no data transmission costs
-- **Incremental Indexing**: Smart change detection to avoid re-indexing unchanged files
-- **Extensible Architecture**: Easy to add new audit categories and rules
+- **100% Offline & Private**: Local Ollama + ChromaDB + zero external CDNs or telemetry
+- **AST & Language-Aware Chunking**: Python AST symbol/line extraction + language-specific splitting
+- **Hybrid RAG (Dense + BM25 RRF)**: Combines semantic embeddings with Okapi BM25 via Reciprocal Rank Fusion for cross-file context
+- **Structured Pydantic Outputs**: Schema-validated findings (`critical`–`info`, confidence, line numbers)
+- **Automated AI Eval Suite**: Precision, Recall, F1, False Positive Rate, and Latency benchmarks (`evals/run_eval.py`)
+- **Incremental Indexing**: SHA-256 change detection with batched vector updates
+- **CLI & Web Dashboard**: Rich terminal UI + FastAPI web app with cached JSON/HTML reports
 
 ## 🏗️ Architecture
 
@@ -206,16 +206,47 @@ codesage audit query "SQL injection in login function" --category security
 
 ```
 codesage/
-├── __init__.py              # Package exports
-├── __main__.py             # CLI entry point
-├── cli.py                  # Command-line interface
-├── config.py               # Configuration management
-├── document_processor.py   # Code loading & chunking
-├── vector_store.py         # ChromaDB vector database
-├── auditor.py              # LLM-powered semantic analysis
-└── data/                   # Persistent storage (auto-created)
-    └── chroma_db/         # Vector database files
+├── __init__.py              # Lazy package exports
+├── __main__.py              # CLI entry point
+├── cli.py                   # Rich CLI interface
+├── config.py                # Pydantic Settings management
+├── document_processor.py    # AST & language-aware code chunking
+├── vector_store.py          # ChromaDB + BM25 RRF hybrid retrieval
+├── auditor.py               # Structured-output LLM auditor
+└── web/
+    ├── app.py               # FastAPI backend & cached report exports
+    ├── templates/index.html # 100% offline Web UI
+    └── static/              # Local CSS & JS
+evals/
+├── dataset.py               # Curated security/performance/clean benchmark
+└── run_eval.py              # Precision, Recall, F1 & latency evaluator
+tests/                       # Unit & FastAPI integration tests
 ```
+
+## 📊 AI Evaluation Benchmark
+
+Run the built-in evaluation suite against your local Ollama model (or `--mock` for CI verification):
+
+```bash
+python -m evals.run_eval          # Live Ollama end-to-end evaluation
+python -m evals.run_eval --mock   # Deterministic pipeline verification
+python -m evals.eval_retrieval    # Fast Dense vs BM25 vs Hybrid RRF ablation (<5s)
+```
+
+### Retrieval Ablation (`evals.eval_retrieval`)
+
+| Retriever | Recall@3 | MRR@3 | Avg Latency |
+| :--- | :---: | :---: | :---: |
+| **Dense Only (`all-MiniLM-L6-v2`)** | 1.00 | 1.0000 | 171.73 ms |
+| **BM25 Only (Code-Tokenized)** | 1.00 | 0.9167 | 1.07 ms |
+| **Hybrid RRF (Dense + BM25)** | **1.00** | **1.0000** | **80.46 ms** |
+
+### End-to-End Audit Evaluation (`evals.run_eval`, CPU-Only Docker Ollama)
+
+| Model | Precision | Recall | F1 | Avg Latency / File | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`llama3:latest` (8B)** | **0.80** | **1.00** | **0.8889** | 200.4 s | Genuine classification on all 4 defect classes (`SQLi`, `OS Command Injection`, `Path Traversal`, `N+1 Query`); 1 FP on parameterized SQLite query |
+| **`qwen2.5-coder:1.5b` (1.5B)** | 0.80* | 1.00* | 0.8889* | **63.3 s** | **3.2× faster** on CPU, but 1.5B model collapsed unfamiliar security classes (`cmd_injection`, `path_traversal`) to `"SQL Injection"` titles |
 
 ## 🔧 Troubleshooting
 
